@@ -94,6 +94,37 @@ def _add_torrent(client, path, parent_id):
     return client.Transfer.add_torrent(path=path, parent_id=parent_id)
 
 
+@retry_with_backoff(max_retries=5)
+def _add_magnet(client, magnet_link, parent_id):
+    return client.Transfer.add_url(magnet_link, parent_id=parent_id)
+
+
+def read_magnet_link(path: str) -> tuple[str | None, Exception | None]:
+    """
+    Reads a .magnet file and extracts the magnet URI it contains.
+
+    Magnet files (e.g. written by Sonarr's torrent blackhole) are plain text
+    files holding a single "magnet:?" link. Magnets are sent to put.io via
+    /transfers/add, which accepts the link directly; uploading the file itself
+    to upload.put.io is rejected.
+
+    Returns a tuple (magnet_link, err):
+    * magnet_link is the magnet URI on success, None on failure
+    * err is None on success, or an Exception on failure
+    """
+    try:
+        content = Path(path).read_text(encoding="utf-8")
+    except Exception as e:
+        return None, e
+
+    for line in content.splitlines():
+        line = line.strip()
+        if line.lower().startswith("magnet:?"):
+            return line, None
+
+    return None, ValueError(f"No magnet link found in {path}")
+
+
 def collect_environment() -> tuple[dict | None, Exception | None]:
     """
     Checks whether following env vars are present:
@@ -267,11 +298,22 @@ def configure_torrent_observer(
         # Get the file from the event
         new_torrent = event.src_path
         try:
-            putio_transfer = _add_torrent(
-                putio_client,
-                path=new_torrent,
-                parent_id=target_parent_id,
-            )
+            if new_torrent.endswith(".magnet"):
+                magnet_link, magnet_err = read_magnet_link(new_torrent)
+                if magnet_err:
+                    print(f"[error] Failed to read magnet file: {magnet_err}")
+                    return
+                putio_transfer = _add_magnet(
+                    putio_client,
+                    magnet_link=magnet_link,
+                    parent_id=target_parent_id,
+                )
+            else:
+                putio_transfer = _add_torrent(
+                    putio_client,
+                    path=new_torrent,
+                    parent_id=target_parent_id,
+                )
             print(
                 f"Started Putio transfer for [name={putio_transfer.name}] [id={putio_transfer.id}]"
             )
